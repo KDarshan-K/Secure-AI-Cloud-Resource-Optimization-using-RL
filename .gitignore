@@ -2,4 +2,3 @@ logs/
 __pycache__/
 gym-env/
 ids_state/
-IDS_Implementation.md
