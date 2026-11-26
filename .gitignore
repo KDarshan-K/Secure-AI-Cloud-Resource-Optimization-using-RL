@@ -1,0 +1,32 @@
+
+# Virtual environments
+venv/
+.venv/
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Backup and old files
+*_backup.py
+*_backup_v*.py
+*_old.py
+
+# IDE
+.vscode/
+.idea/
+
+# Training logs
+logs/
+*.log
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Temporary files
+*.tmp
+*.bak
+.DS_Store
+Thumbs.db

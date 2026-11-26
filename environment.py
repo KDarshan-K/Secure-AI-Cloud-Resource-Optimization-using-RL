@@ -6,13 +6,15 @@ import numpy as np
 
 class CloudEnv(gym.Env):
 
+    metadata = {"render_modes": []}
+
     def __init__(self):
 
         super().__init__()
 
-        # ======================
-        # Load datasets
-        # ======================
+        # ==========================================================
+        # LOAD RAW CLOUD DATASETS
+        # ==========================================================
 
         google = pd.read_csv(
             "datasets/google_cluster_trace.csv"
@@ -26,299 +28,663 @@ class CloudEnv(gym.Env):
             "datasets/aws_cur_report.csv"
         )
 
-        rl = pd.read_csv(
-            "datasets/rl_training_dataset.csv"
-        )
+        # ==========================================================
+        # GOOGLE
+        # ==========================================================
 
+        google_std = pd.DataFrame({
 
-        # ======================
-        # Standardize columns
-        # Rename based on actual dataset columns
-        # ======================
+            "cpu_req":
+                google["cpu_request"],
 
-        google = google.rename(columns={
+            "mem_req":
+                google["memory_request_gb"],
 
-            "cpu_request": "cpu",
+            "cpu_util":
+                google["cpu_utilization"],
 
-            "memory_request_gb": "memory",
+            "mem_util":
+                google["memory_utilization"],
 
-            "cpu_utilization": "utilization",
+            "priority":
+                google["priority"],
 
-            "priority": "priority",
+            "duration":
+                google["duration_sec"],
 
-            "duration_sec": "duration"
-
+            "security_risk":
+                0.20
         })
 
+        # ==========================================================
+        # ALIBABA
+        # ==========================================================
 
-        alibaba = alibaba.rename(columns={
+        # Alibaba does not have the same priority field,
+        # so we use a neutral priority baseline.
 
-            "cpu_usage": "cpu",
+        # security_tag is converted to a simple risk proxy.
 
-            "mem_usage": "memory",
+        if "security_tag" in alibaba.columns:
 
-            "utilization": "utilization",
+            security_risk = (
+                alibaba["security_tag"]
+                .notna()
+                .astype(float)
+                * 0.30
+            )
 
-            "priority": "priority",
+        else:
 
-            "runtime": "duration"
+            security_risk = 0.20
 
+        alibaba_std = pd.DataFrame({
+
+            "cpu_req":
+                alibaba["plan_cpu"],
+
+            "mem_req":
+                alibaba["plan_mem_gb"],
+
+            "cpu_util":
+                alibaba["cpu_avg"],
+
+            "mem_util":
+                alibaba["mem_avg"],
+
+            "priority":
+                1.0,
+
+            "duration":
+                alibaba["runtime_sec"],
+
+            "security_risk":
+                security_risk
         })
 
+        # ==========================================================
+        # AWS
+        # ==========================================================
 
-        aws = aws.rename(columns={
+        aws_std = pd.DataFrame({
 
-            "CPUUtilization": "cpu",
+            "cpu_req":
+                aws["vcpu"],
 
-            "MemoryUtilization": "memory",
+            "mem_req":
+                aws["memory_gb"],
 
-            "ResourceUtilization": "utilization",
+            "cpu_util":
+                aws["cpu_utilization"],
 
-            "Priority": "priority",
+            "mem_util":
+                aws["memory_utilization"],
 
-            "Duration": "duration"
+            "priority":
+                1.0,
 
+            "duration":
+                aws["hours_used"],
+
+            "security_risk":
+                0.20
         })
 
-
-        rl = rl.rename(columns={
-
-            "cpu": "cpu",
-
-            "memory": "memory",
-
-            "utilization": "utilization",
-
-            "priority": "priority",
-
-            "duration": "duration"
-
-        })
-
-
-        # ======================
-        # Keep only required cols
-        # ======================
-
-        required = [
-
-            "cpu",
-
-            "memory",
-
-            "utilization",
-
-            "priority",
-
-            "duration"
-
-        ]
-
-
-        google = google.reindex(
-            columns=required
-        )
-
-        alibaba = alibaba.reindex(
-            columns=required
-        )
-
-        aws = aws.reindex(
-            columns=required
-        )
-
-        rl = rl.reindex(
-            columns=required
-        )
-
-
-        # ======================
-        # Merge datasets
-        # ======================
+        # ==========================================================
+        # COMBINE RAW DATASETS
+        # ==========================================================
 
         self.df = pd.concat(
-
             [
-
-                google,
-
-                alibaba,
-
-                aws,
-
-                rl
-
+                google_std,
+                alibaba_std,
+                aws_std
             ],
-
             ignore_index=True
-
         )
 
+        # ==========================================================
+        # CLEAN DATA
+        # ==========================================================
 
-        # Remove missing values
+        self.df = self.df.replace(
+            [np.inf, -np.inf],
+            np.nan
+        )
 
-        self.df.fillna(
+        self.df.fillna(0, inplace=True)
+
+        numeric_columns = [
+            "cpu_req",
+            "mem_req",
+            "cpu_util",
+            "mem_util",
+            "priority",
+            "duration",
+            "security_risk"
+        ]
+
+        for column in numeric_columns:
+
+            self.df[column] = pd.to_numeric(
+                self.df[column],
+                errors="coerce"
+            ).fillna(0)
+
+        # ==========================================================
+        # UTILIZATION IS ALREADY 0-1
+        # ==========================================================
+
+        self.df["cpu_util"] = np.clip(
+            self.df["cpu_util"],
             0,
-            inplace=True
+            1
         )
 
+        self.df["mem_util"] = np.clip(
+            self.df["mem_util"],
+            0,
+            1
+        )
+
+        # ==========================================================
+        # PRIORITY NORMALIZATION
+        # ==========================================================
+
+        priority_max = max(
+            self.df["priority"].max(),
+            1
+        )
+
+        self.df["priority"] = (
+            self.df["priority"] /
+            priority_max
+        )
+
+        self.df["priority"] = np.clip(
+            self.df["priority"],
+            0,
+            1
+        )
+
+        # ==========================================================
+        # SECURITY RISK
+        # ==========================================================
+
+        self.df["security_risk"] = np.clip(
+            self.df["security_risk"],
+            0,
+            1
+        )
+
+        # ==========================================================
+        # RESOURCE VALUES
+        # ==========================================================
+
+        self.df["cpu_req"] = (
+            self.df["cpu_req"].clip(lower=0)
+        )
+
+        self.df["mem_req"] = (
+            self.df["mem_req"].clip(lower=0)
+        )
+
+        self.df["duration"] = (
+            self.df["duration"].clip(lower=0)
+        )
+
+        # ==========================================================
+        # STATE NORMALIZATION VALUES
+        # ==========================================================
+
+        self.cpu_max = max(
+            self.df["cpu_req"].max(),
+            1
+        )
+
+        self.mem_max = max(
+            self.df["mem_req"].max(),
+            1
+        )
+
+        # ==========================================================
+        # ENVIRONMENT
+        # ==========================================================
 
         self.current_step = 0
 
+        # ==========================================================
+        # ACTION SPACE
+        # ==========================================================
 
-        # ======================
-        # RL action space
-        # ======================
+        # 0 = 60%
+        # 1 = 80%
+        # 2 = 100%
+        # 3 = 120%
+        # 4 = 150%
 
         self.action_space = spaces.Discrete(5)
 
-        """
-        0 → Increase VM
-        1 → Decrease VM
-        2 → Migrate VM
-        3 → Allocate resource
-        4 → Do nothing
-        """
-
-
-        # ======================
-        # Observation space
-        # ======================
+        # ==========================================================
+        # OBSERVATION SPACE
+        # ==========================================================
 
         self.observation_space = spaces.Box(
-
-            low=0,
-
-            high=100,
-
+            low=0.0,
+            high=1.0,
             shape=(5,),
-
             dtype=np.float32
-
         )
 
+    # ==============================================================
+    # RESET
+    # ==============================================================
 
-    def reset(self, seed=None):
+    def reset(
+        self,
+        seed=None,
+        options=None
+    ):
+
+        super().reset(seed=seed)
 
         self.current_step = 0
 
-        state = self.get_state()
+        return (
+            self.get_state(),
+            {}
+        )
 
-        return state,{}
-
-
+    # ==============================================================
+    # STATE
+    # ==============================================================
 
     def get_state(self):
 
         row = self.df.iloc[
-
             self.current_step
-
         ]
-
 
         state = np.array([
 
-            row["cpu"],
+            row["cpu_req"] /
+            self.cpu_max,
 
-            row["memory"],
+            row["mem_req"] /
+            self.mem_max,
 
-            row["utilization"],
+            row["cpu_util"],
 
-            row["priority"],
+            row["mem_util"],
 
-            row["duration"]
+            row["priority"]
 
-        ])
+        ], dtype=np.float32)
 
-
-        return state.astype(
-
-            np.float32
-
+        return np.clip(
+            state,
+            0,
+            1
         )
 
-
+    # ==============================================================
+    # STEP
+    # ==============================================================
 
     def step(self, action):
 
         row = self.df.iloc[
-
             self.current_step
-
         ]
 
+        # ==========================================================
+        # WORKLOAD INFORMATION
+        # ==========================================================
 
-        reward = 0
+        cpu_req = float(
+            row["cpu_req"]
+        )
 
+        mem_req = float(
+            row["mem_req"]
+        )
 
-        # ======================
-        # Reward function
-        # ======================
+        cpu_util = float(
+            row["cpu_util"]
+        )
 
-        if action == 0:
+        mem_util = float(
+            row["mem_util"]
+        )
 
-            reward += 10
+        security_risk = float(
+            row["security_risk"]
+        )
 
+        # ==========================================================
+        # ALLOCATION ACTION
+        # ==========================================================
 
-        elif action == 1:
+        allocation_levels = {
 
-            reward -= 5
+            0: 0.60,
 
+            1: 0.80,
 
-        elif action == 2:
+            2: 1.00,
 
-            reward += 5
+            3: 1.20,
 
+            4: 1.50
+        }
 
-        elif action == 3:
+        multiplier = allocation_levels[
+            int(action)
+        ]
 
-            reward += 8
+        # ==========================================================
+        # ALLOCATED RESOURCES
+        # ==========================================================
 
+        allocated_cpu = (
+            cpu_req *
+            multiplier
+        )
+
+        allocated_memory = (
+            mem_req *
+            multiplier
+        )
+
+        # ==========================================================
+        # ACTUAL RESOURCE USAGE
+        # ==========================================================
+
+        used_cpu = (
+            cpu_req *
+            cpu_util
+        )
+
+        used_memory = (
+            mem_req *
+            mem_util
+        )
+
+        # ==========================================================
+        # CPU UTILIZATION OF ALLOCATED RESOURCE
+        # ==========================================================
+
+        if allocated_cpu > 0:
+
+            actual_cpu_utilization = (
+                used_cpu /
+                allocated_cpu
+            )
+
+        else:
+
+            actual_cpu_utilization = 0
+
+        # ==========================================================
+        # MEMORY UTILIZATION OF ALLOCATED RESOURCE
+        # ==========================================================
+
+        if allocated_memory > 0:
+
+            actual_memory_utilization = (
+                used_memory /
+                allocated_memory
+            )
+
+        else:
+
+            actual_memory_utilization = 0
+
+        # ==========================================================
+        # RESOURCE WASTAGE
+        # ==========================================================
+
+        total_allocated = (
+            allocated_cpu +
+            allocated_memory
+        )
+
+        total_used = (
+            used_cpu +
+            used_memory
+        )
+
+        if total_allocated > 0:
+
+            resource_wastage = (
+                total_allocated -
+                total_used
+            ) / total_allocated
+
+        else:
+
+            resource_wastage = 0
+
+        resource_wastage = np.clip(
+            resource_wastage,
+            0,
+            1
+        )
+
+        # ==========================================================
+        # ALLOCATION EFFICIENCY
+        # ==========================================================
+
+        allocation_efficiency = (
+            1 -
+            resource_wastage
+        )
+
+        # ==========================================================
+        # SLA
+        # ==========================================================
+
+        # Actual workload demand
+
+        cpu_required = (
+            cpu_req *
+            cpu_util
+        )
+
+        memory_required = (
+            mem_req *
+            mem_util
+        )
+
+        cpu_sla_failure = (
+            allocated_cpu <
+            cpu_required
+        )
+
+        memory_sla_failure = (
+            allocated_memory <
+            memory_required
+        )
+
+        sla_violation = (
+            cpu_sla_failure or
+            memory_sla_failure
+        )
+
+        # ==========================================================
+        # ENERGY MODEL
+        # ==========================================================
+
+        energy = (
+
+            allocated_cpu *
+            0.04
+
+            +
+
+            allocated_memory *
+            0.02
+        )
+
+        # ==========================================================
+        # COST MODEL
+        # ==========================================================
+
+        cost = (
+
+            allocated_cpu *
+            0.05
+
+            +
+
+            allocated_memory *
+            0.02
+        )
+
+        # ==========================================================
+        # SECURITY RISK
+        # ==========================================================
+
+        final_security_risk = (
+
+            security_risk
+
+            +
+
+            (
+                0.30
+                if sla_violation
+                else 0
+            )
+        )
+
+        final_security_risk = np.clip(
+            final_security_risk,
+            0,
+            1
+        )
+
+        # ==========================================================
+        # REWARD
+        # ==========================================================
+
+        reward = 0.0
+
+        # Reward efficient allocation
 
         reward += (
-
-            row["utilization"]
-
-            * 0.5
-
+            allocation_efficiency *
+            20
         )
 
+        # Penalize wastage
 
         reward -= (
-
-            row["memory"]
-
-            * 0.1
-
+            resource_wastage *
+            10
         )
 
+        # Penalize energy
+
+        reward -= (
+            energy *
+            0.05
+        )
+
+        # Penalize cost
+
+        reward -= (
+            cost *
+            0.05
+        )
+
+        # Strong SLA penalty
+
+        if sla_violation:
+
+            reward -= 30
+
+        # Security penalty
+
+        reward -= (
+            final_security_risk *
+            5
+        )
+
+        # ==========================================================
+        # NEXT STEP
+        # ==========================================================
 
         self.current_step += 1
 
-
-        done = (
-
+        terminated = (
             self.current_step >=
-
-            len(self.df)-1
-
+            len(self.df) - 1
         )
 
+        truncated = False
 
         next_state = self.get_state()
 
+        # ==========================================================
+        # METRICS
+        # ==========================================================
+
+        info = {
+
+            "cpu_requested":
+                cpu_req,
+
+            "memory_requested":
+                mem_req,
+
+            "cpu_used":
+                used_cpu,
+
+            "memory_used":
+                used_memory,
+
+            "cpu_allocated":
+                allocated_cpu,
+
+            "memory_allocated":
+                allocated_memory,
+
+            "cpu_utilization":
+                actual_cpu_utilization,
+
+            "memory_utilization":
+                actual_memory_utilization,
+
+            "resource_wastage":
+                resource_wastage,
+
+            "sla_violation":
+                int(sla_violation),
+
+            "energy_consumption":
+                energy,
+
+            "cost":
+                cost,
+
+            "security_risk":
+                final_security_risk,
+
+            "allocation_efficiency":
+                allocation_efficiency,
+
+            "action":
+                int(action),
+
+            "allocation_multiplier":
+                multiplier
+        }
 
         return (
-
             next_state,
-
-            reward,
-
-            done,
-
-            False,
-
-            {}
-
+            float(reward),
+            terminated,
+            truncated,
+            info
         )
